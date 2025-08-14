@@ -1,0 +1,695 @@
+// src/mcp/MCPServer.ts
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { SchemaDiscoveryEngine } from '../engines/SchemaDiscoveryEngine.js';
+import { RealTimeMonitoringEngine } from '../engines/RealTimeMonitoringEngine.js';
+import { BusinessIntelligenceEngine } from '../engines/BusinessIntelligenceEngine.js';
+import { Trino, BasicAuth } from 'trino-client';
+import OpenAI from 'openai';
+
+interface MCPServerConfig {
+  openaiApiKey: string;
+  trinoConfig: {
+    server: string;
+    catalog: string;
+    schema: string;
+    user: string;
+  };
+}
+
+interface ConversationContext {
+  sessionId: string;
+  userId?: string;
+  conversationHistory: Array<{
+    timestamp: Date;
+    type: 'user' | 'assistant' | 'tool_call' | 'tool_result';
+    content: string;
+    toolName?: string;
+  }>;
+  businessContext?: {
+    industry?: string;
+    companyStage?: string;
+    userRole?: string;
+  };
+}
+
+export class AskaraMCPServer {
+  private server: Server;
+  private openai: OpenAI;
+  private schemaDiscovery: SchemaDiscoveryEngine;
+  private monitoring: RealTimeMonitoringEngine;
+  private businessIntelligence: BusinessIntelligenceEngine;
+  private conversations: Map<string, ConversationContext> = new Map();
+  private trinoClient: any;
+
+  constructor(config: MCPServerConfig) {
+    // Initialize engines
+    this.openai = new OpenAI({ apiKey: config.openaiApiKey });
+    
+    this.schemaDiscovery = new SchemaDiscoveryEngine(config.trinoConfig);
+    
+    this.businessIntelligence = new BusinessIntelligenceEngine(config.openaiApiKey);
+    
+    this.monitoring = new RealTimeMonitoringEngine(
+      config.trinoConfig,
+      config.openaiApiKey,
+      this.schemaDiscovery
+    );
+
+    this.trinoClient = Trino.create({
+      server: config.trinoConfig.server,
+      catalog: config.trinoConfig.catalog,
+      schema: config.trinoConfig.schema,
+      auth: new BasicAuth(config.trinoConfig.user),
+    });
+
+    // Initialize MCP server
+    this.server = new Server(
+      {
+        name: 'askara-mcp-server',
+        version: '1.0.0',
+        description: 'Askara AI Business Analyst - MCP Server'
+      },
+      {
+        capabilities: {
+          tools: {},
+          logging: {}
+        }
+      }
+    );
+
+    this.setupToolHandlers();
+  }
+
+  private setupToolHandlers(): void {
+    // List available tools
+    this.server.setRequestHandler(ListToolsRequestSchema, async () => {
+      return {
+        tools: [
+          {
+            name: 'discover_schema',
+            description: 'Discover database schema, tables, relationships, and business context',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                forceRefresh: { type: 'boolean', description: 'Force refresh of cached schema' }
+              }
+            }
+          },
+          {
+            name: 'analyze_business_data',
+            description: 'Perform comprehensive 4-layer business analysis on any business question',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                question: { type: 'string', description: 'Business question to analyze' },
+                businessContext: {
+                  type: 'object',
+                  properties: {
+                    industry: { type: 'string' },
+                    companyStage: { type: 'string' },
+                    userRole: { type: 'string' }
+                  }
+                }
+              },
+              required: ['question']
+            }
+          },
+          {
+            name: 'execute_sql_query',
+            description: 'Execute custom SQL queries against the federated database',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                sql: { type: 'string', description: 'SQL query to execute' }
+              },
+              required: ['sql']
+            }
+          },
+          {
+            name: 'start_monitoring',
+            description: 'Initialize real-time business monitoring with automatic metric discovery',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                customMetrics: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      name: { type: 'string' },
+                      query: { type: 'string' },
+                      threshold: { type: 'number' }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          {
+            name: 'get_monitoring_status',
+            description: 'Get current real-time monitoring status and active metrics',
+            inputSchema: {
+              type: 'object',
+              properties: {}
+            }
+          },
+          {
+            name: 'get_active_alerts',
+            description: 'Retrieve active business alerts with impact analysis',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                level: { type: 'string', enum: ['warning', 'critical', 'all'] }
+              }
+            }
+          },
+          {
+            name: 'acknowledge_alert',
+            description: 'Acknowledge a business alert',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                alertId: { type: 'string', description: 'Alert ID to acknowledge' }
+              },
+              required: ['alertId']
+            }
+          },
+          {
+            name: 'get_metric_history',
+            description: 'Get historical data for a specific business metric',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                metricId: { type: 'string', description: 'Metric ID to get history for' },
+                limit: { type: 'number', description: 'Number of historical points to return' }
+              },
+              required: ['metricId']
+            }
+          },
+          {
+            name: 'generate_business_insights',
+            description: 'Generate strategic business insights from current data and trends',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                focus: { type: 'string', description: 'Focus area: revenue, customers, operations, growth' },
+                timeframe: { type: 'string', description: 'Analysis timeframe: today, week, month, quarter' }
+              }
+            }
+          },
+          {
+            name: 'create_custom_metric',
+            description: 'Create a custom business metric for monitoring',
+            inputSchema: {
+              type: 'object',
+              properties: {
+                name: { type: 'string', description: 'Metric name' },
+                description: { type: 'string', description: 'Metric description' },
+                query: { type: 'string', description: 'SQL query for the metric' },
+                thresholds: {
+                  type: 'object',
+                  properties: {
+                    warning: { type: 'number' },
+                    critical: { type: 'number' }
+                  }
+                },
+                frequency: { type: 'number', description: 'Check frequency in minutes' }
+              },
+              required: ['name', 'query', 'thresholds']
+            }
+          }
+        ]
+      };
+    });
+
+    // Handle tool calls
+    this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
+      try {
+        switch (request.params.name) {
+          case 'discover_schema':
+            return await this.handleDiscoverSchema(request.params.arguments);
+          
+          case 'analyze_business_data':
+            return await this.handleAnalyzeBusinessData(request.params.arguments);
+          
+          case 'execute_sql_query':
+            return await this.handleExecuteSQLQuery(request.params.arguments);
+          
+          case 'start_monitoring':
+            return await this.handleStartMonitoring(request.params.arguments);
+          
+          case 'get_monitoring_status':
+            return await this.handleGetMonitoringStatus(request.params.arguments);
+          
+          case 'get_active_alerts':
+            return await this.handleGetActiveAlerts(request.params.arguments);
+          
+          case 'acknowledge_alert':
+            return await this.handleAcknowledgeAlert(request.params.arguments);
+          
+          case 'get_metric_history':
+            return await this.handleGetMetricHistory(request.params.arguments);
+          
+          case 'generate_business_insights':
+            return await this.handleGenerateBusinessInsights(request.params.arguments);
+          
+          case 'create_custom_metric':
+            return await this.handleCreateCustomMetric(request.params.arguments);
+          
+          default:
+            throw new Error(`Unknown tool: ${request.params.name}`);
+        }
+      } catch (error) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: `Error executing ${request.params.name}: ${error instanceof Error ? error.message : 'Unknown error'}`
+            }
+          ]
+        };
+      }
+    });
+  }
+
+  private async handleDiscoverSchema(args: any) {
+    const forceRefresh = args?.forceRefresh || false;
+    const schema = await this.schemaDiscovery.discoverSchema(forceRefresh);
+    
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `Schema Discovery Complete:
+
+📊 **Database Overview:**
+- **Tables Found**: ${schema.tables.length}
+- **Relationships**: ${schema.relationships.length}
+- **Business Rules**: ${schema.businessRules.length}
+
+🏗️ **Tables & Structure:**
+${schema.tables.map(table => `
+**${table.tableName}**:
+${table.columns.map(col => `  - ${col.name} (${col.type})${col.isPrimaryKey ? ' PK' : ''}${col.isForeignKey ? ' FK' : ''}`).join('\n')}
+  Purpose: ${table.businessContext}
+`).join('\n')}
+
+🔗 **Relationships:**
+${schema.relationships.map(rel => `  ${rel.fromTable}.${rel.fromColumn} → ${rel.toTable}.${rel.toColumn}`).join('\n')}
+
+📋 **Business Rules:**
+${schema.businessRules.map(rule => `  - ${rule}`).join('\n')}
+
+✅ Schema is now cached and ready for intelligent SQL generation.`
+        }
+      ]
+    };
+  }
+
+  private async handleAnalyzeBusinessData(args: any) {
+    const { question, businessContext } = args;
+    
+    // Get schema for intelligent SQL generation
+    const schema = await this.schemaDiscovery.discoverSchema();
+    
+    // Generate SQL using schema context
+    const sqlCompletion = await this.openai.chat.completions.create({
+      model: "gpt-4o",
+      messages: [
+        { 
+          role: "system", 
+          content: schema.sqlGenerationContext + "\n\nIMPORTANT: Respond with ONLY the raw SQL query. NO markdown, NO backticks, NO explanations."
+        },
+        { role: "user", content: question }
+      ],
+      max_tokens: 300
+    });
+
+    let generatedSQL = sqlCompletion.choices[0].message.content?.trim() || "";
+    generatedSQL = generatedSQL.replace(/```sql\n?/g, '').replace(/```\n?/g, '').replace(/;$/, '').trim();
+    
+    // Execute SQL
+    const iterator = await this.trinoClient.query(generatedSQL);
+    const rows: any[] = [];
+    let columns: string[] = [];
+
+    for await (const page of iterator) {
+      if (page.data && page.data.length > 0) {
+        rows.push(...page.data);
+        if (columns.length === 0 && page.columns) {
+          columns = page.columns.map((col: any) => col.name);
+        }
+      }
+    }
+
+    // Perform 4-layer business analysis
+    const analysisRequest = {
+      question,
+      sqlQuery: generatedSQL,
+      queryResults: { columns, rows, rowCount: rows.length },
+      businessContext: businessContext || {}
+    };
+
+    const analysis = await this.businessIntelligence.analyzeResults(analysisRequest);
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `🧠 **Comprehensive Business Analysis**
+
+❓ **Question**: ${question}
+
+📊 **Data Analysis**:
+- **Query**: \`${generatedSQL}\`
+- **Results**: ${rows.length} rows found
+- **Key Data**: ${JSON.stringify(rows.slice(0, 3))}
+
+🔍 **DESCRIPTIVE ANALYSIS** (What happened?):
+${analysis.descriptive.summary}
+
+🔧 **DIAGNOSTIC ANALYSIS** (Why did it happen?):
+${analysis.diagnostic.explanation}
+
+🔮 **PREDICTIVE ANALYSIS** (What will happen?):
+${analysis.predictive.trends.join('; ')}
+
+🎯 **PRESCRIPTIVE ANALYSIS** (What should we do?):
+**Immediate Actions:**
+${analysis.prescriptive.immediateActions.map(action => `- ${action.action} (${action.priority} priority) - Expected: ${action.expectedImpact}`).join('\n')}
+
+**Strategic Actions:**
+${analysis.prescriptive.strategicActions.map(action => `- ${action.action} (${action.timeline}) - Resources: ${action.resources}`).join('\n')}
+
+💡 **Key Insights**:
+${analysis.keyInsights.map(insight => `• ${insight}`).join('\n')}
+
+📋 **Executive Summary**:
+${analysis.executiveSummary}
+
+🎯 **Confidence Score**: ${(analysis.confidence * 100).toFixed(0)}%`
+        }
+      ]
+    };
+  }
+
+  private async handleExecuteSQLQuery(args: any) {
+    const { sql } = args;
+    
+    const iterator = await this.trinoClient.query(sql);
+    const rows: any[] = [];
+    let columns: string[] = [];
+
+    for await (const page of iterator) {
+      if (page.data && page.data.length > 0) {
+        rows.push(...page.data);
+        if (columns.length === 0 && page.columns) {
+          columns = page.columns.map((col: any) => col.name);
+        }
+      }
+    }
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `📊 **SQL Query Results**
+
+**Query**: \`${sql}\`
+**Rows**: ${rows.length}
+**Columns**: ${columns.join(', ')}
+
+**Results**:
+${rows.slice(0, 10).map((row, i) => `${i + 1}. ${JSON.stringify(row)}`).join('\n')}
+${rows.length > 10 ? `\n... and ${rows.length - 10} more rows` : ''}`
+        }
+      ]
+    };
+  }
+
+  private async handleStartMonitoring(args: any) {
+    await this.monitoring.initializeDefaultMetrics();
+    await this.monitoring.startMonitoring();
+    
+    const status = this.monitoring.getMonitoringStatus();
+    const metrics = this.monitoring.getActiveMetrics();
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `🚀 **Real-Time Monitoring Started**
+
+📊 **Status**:
+- **Active Metrics**: ${status.activeMetrics}
+- **Total Alerts**: ${status.totalAlerts}
+- **Unacknowledged**: ${status.unacknowledgedAlerts}
+
+📈 **Monitoring Metrics**:
+${metrics.map(metric => `
+**${metric.name}**:
+- Description: ${metric.description}
+- Frequency: Every ${metric.frequency} minutes
+- Status: ${metric.enabled ? '✅ Active' : '❌ Disabled'}
+`).join('\n')}
+
+🔔 Your business is now being monitored 24/7. You'll receive alerts for:
+- Revenue drops below thresholds
+- Unusual order patterns  
+- Customer acquisition issues
+- Any anomalies detected by AI
+
+✅ Monitoring system is now actively protecting your business!`
+        }
+      ]
+    };
+  }
+
+  private async handleGetMonitoringStatus(args: any) {
+    const status = this.monitoring.getMonitoringStatus();
+    const metrics = this.monitoring.getActiveMetrics();
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `📊 **Real-Time Monitoring Status**
+
+🔄 **System Status**:
+- **Active Metrics**: ${status.activeMetrics}
+- **Total Alerts**: ${status.totalAlerts}  
+- **Unacknowledged Alerts**: ${status.unacknowledgedAlerts}
+- **Uptime**: ${status.monitoringUptime}
+
+📈 **Active Metrics**:
+${metrics.map(metric => `
+- **${metric.name}**: ${metric.description} (every ${metric.frequency}min)
+`).join('')}
+
+${status.unacknowledgedAlerts > 0 ? '🚨 **You have unacknowledged alerts!** Use get_active_alerts to see them.' : '✅ All systems running normally.'}`
+        }
+      ]
+    };
+  }
+
+  private async handleGetActiveAlerts(args: any) {
+    const alerts = this.monitoring.getActiveAlerts();
+    const metrics = this.monitoring.getActiveMetrics();
+
+    if (alerts.length === 0) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: '✅ **No Active Alerts** - All business metrics are within normal ranges.'
+          }
+        ]
+      };
+    }
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `🚨 **Active Business Alerts** (${alerts.length})
+
+${alerts.map(alert => {
+  const metric = metrics.find(m => m.id === alert.metricId);
+  return `
+🔔 **${alert.level.toUpperCase()} ALERT**
+- **Metric**: ${metric?.name || alert.metricId}
+- **Current Value**: ${alert.currentValue}
+- **Threshold**: ${alert.threshold}
+- **Time**: ${alert.timestamp.toLocaleString()}
+
+💼 **Business Impact**: ${alert.businessImpact}
+
+🎯 **Recommended Actions**:
+${alert.recommendedActions.map(action => `  • ${action}`).join('\n')}
+
+📋 **Alert ID**: ${alert.id}
+---
+`;
+}).join('')}
+
+💡 Use acknowledge_alert with the Alert ID to mark alerts as handled.`
+        }
+      ]
+    };
+  }
+
+  private async handleAcknowledgeAlert(args: any) {
+    const { alertId } = args;
+    const success = this.monitoring.acknowledgeAlert(alertId);
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: success 
+            ? `✅ **Alert Acknowledged**: ${alertId} has been marked as handled.`
+            : `❌ **Alert Not Found**: Could not find alert with ID ${alertId}.`
+        }
+      ]
+    };
+  }
+
+  private async handleGetMetricHistory(args: any) {
+    const { metricId, limit = 20 } = args;
+    const history = this.monitoring.getMetricHistory(metricId, limit);
+    const metrics = this.monitoring.getActiveMetrics();
+    const metric = metrics.find(m => m.id === metricId);
+
+    if (!metric) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `❌ **Metric Not Found**: No metric found with ID '${metricId}'.
+
+📊 **Available Metrics**:
+${metrics.map(m => `• ${m.id}: ${m.name}`).join('\n')}`
+          }
+        ]
+      };
+    }
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `📈 **Metric History: ${metric.name}**
+
+📊 **Recent Values** (last ${history.length} readings):
+${history.map(h => `
+- ${h.timestamp.toLocaleString()}: **${h.value}** ${h.changePercent ? `(${h.changePercent > 0 ? '+' : ''}${h.changePercent.toFixed(1)}%)` : ''} [${h.alertLevel}]
+`).join('')}
+
+${history.length === 0 ? '⏳ No historical data available yet. Monitoring system is still collecting initial data.' : ''}
+
+📋 **Metric Details**:
+- **Description**: ${metric.description}
+- **Check Frequency**: Every ${metric.frequency} minutes
+- **Status**: ${metric.enabled ? 'Active' : 'Disabled'}`
+        }
+      ]
+    };
+  }
+
+  private async handleGenerateBusinessInsights(args: any) {
+    const { focus = 'overall', timeframe = 'current' } = args;
+    
+    // Get current business data
+    const schema = await this.schemaDiscovery.discoverSchema();
+    const monitoringStatus = this.monitoring.getMonitoringStatus();
+    const alerts = this.monitoring.getActiveAlerts();
+
+    // Generate insights based on current state
+    const insights = await this.openai.chat.completions.create({
+      model: "gpt-4o",
+      messages: [
+        {
+          role: "system",
+          content: "You are a senior business consultant. Provide strategic insights based on current business data and monitoring status."
+        },
+        {
+          role: "user",
+          content: `Generate business insights for:
+          
+Focus Area: ${focus}
+Timeframe: ${timeframe}
+Active Metrics: ${monitoringStatus.activeMetrics}
+Active Alerts: ${alerts.length}
+Database Tables: ${schema.tables.map(t => t.tableName).join(', ')}
+
+Provide strategic recommendations and insights.`
+        }
+      ],
+      max_tokens: 500
+    });
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `💡 **Strategic Business Insights** (${focus} focus, ${timeframe})
+
+${insights.choices[0].message.content}
+
+📊 **Current System Status**:
+- **Monitoring**: ${monitoringStatus.activeMetrics} metrics active
+- **Alerts**: ${alerts.length} requiring attention
+- **Data Sources**: ${schema.tables.length} tables available
+
+🎯 **Next Steps**: Use analyze_business_data to dive deeper into specific questions or start_monitoring to track key metrics automatically.`
+        }
+      ]
+    };
+  }
+
+  private async handleCreateCustomMetric(args: any) {
+    const { name, description, query, thresholds, frequency = 60 } = args;
+    
+    const customMetric = {
+      id: name.toLowerCase().replace(/\s+/g, '_'),
+      name,
+      description: description || `Custom metric: ${name}`,
+      query,
+      alertThresholds: {
+        critical: { operator: '<', value: thresholds.critical },
+        warning: { operator: '<', value: thresholds.warning }
+      },
+      frequency,
+      businessContext: 'Custom user-defined metric',
+      enabled: true
+    };
+
+    this.monitoring.addCustomMetric(customMetric);
+
+    return {
+      content: [
+        {
+          type: 'text',
+          text: `✅ **Custom Metric Created**: ${name}
+
+📊 **Metric Details**:
+- **ID**: ${customMetric.id}
+- **Description**: ${description}
+- **Query**: \`${query}\`
+- **Frequency**: Every ${frequency} minutes
+- **Thresholds**: Warning < ${thresholds.warning}, Critical < ${thresholds.critical}
+
+🔄 **Status**: Metric is now active and being monitored. You'll receive alerts when values fall below your thresholds.`
+        }
+      ]
+    };
+  }
+
+  async start(): Promise<void> {
+    const transport = new StdioServerTransport();
+    await this.server.connect(transport);
+    console.log('🚀 Askara MCP Server started successfully');
+  }
+}
